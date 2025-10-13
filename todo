@@ -7,16 +7,18 @@ if [[ -z "$PRJDIR" ]]; then
   source "$HOME/.gtdrc"
 fi
 
-ACTIVE_KEYWORDS=("TODO" "TASK" "NOTE" "REMINDER" "EVENT" "MEETING" "CALL" "EMAIL" "MESSAGE" "FOLLOWUP" "REVIEW" "CHECKIN" "CHECKOUT" "RESEARCH" "READING" "WRITING" "DRAFT" "EDITING" "FINALIZE" "SUBMIT" "PRESENTATION" "WAITING" "DEFERRED" "DELEGATED")
+ACTIVE_KEYWORDS=("TODO" "TASK" "NOTE" "REMINDER" "EVENT" "MEETING" "CALL" "EMAIL" "MESSAGE" "FOLLOWUP" "REVIEW" "CHECKIN" "CHECKOUT" "RESEARCH" "READING" "WRITING" "DRAFT" "EDITING" "FINALIZE" "SUBMIT" "PRESENTTION" "PRESENT" "INPROGRESS" "WORKING" "WAITING" "DEFERRED" "DELEGATED")
 COMPLETED_KEYWORDS=("ARCHIVED" "CANCELED" "DELETED" "DONE" "COMPLETED" "CLOSED")
+
 declare -A projects
+maxlen=0
 
 main() {
 	# Autocompletion
 	# [[ ! -z "$COMP_LINE" ]] && _todo
 
 	if [[ "$#" == "0" ]]; then # No subcommands => show only pending tasks
-		SHOW_PENDING="false" todo ls | sed '/^$/d' | fzf --no-sort --tac --ansi --preview-window=up:60%:wrap --bind "ctrl-u:reload(SHOW_PENDING='false' todo ls | sed '/^$/d')" --bind 'enter:execute(note {1} edit {2})' --bind ctrl-h:up,ctrl-l:down #less -R ;;
+		SHOW_PENDING="false" todo ls | sed '/^$/d' | fzf --no-sort --tac --ansi --preview-window=up:60%:wrap --bind "ctrl-r:reload(SHOW_PENDING='false' todo ls | sed '/^$/d')" --bind 'enter:execute(note {1} edit {2})' --bind ctrl-h:up,ctrl-l:down
 	else # subcommands
 		subcommand="$1"
 		shift
@@ -33,7 +35,7 @@ main() {
 			*) # default - user passed a project name
 			last_cmd="$1"
 			case "$last_cmd" in
-				ls|list) SHOW_PENDING="false" list "$subcommand" | sed '/^$/d' | fzf --no-sort --tac --ansi --preview-window=up:60%:wrap --bind "ctrl-u:reload(SHOW_PENDING='false' todo $subcommand | sed '/^$/d')" --bind 'enter:execute(note {1} edit {2})' --bind ctrl-h:up,ctrl-l:down ;;
+				ls|list) SHOW_PENDING="false" list "$subcommand" | sed '/^$/d' | fzf --no-sort --tac --ansi --preview-window=up:60%:wrap --bind "ctrl-r:reload(SHOW_PENDING='false' todo $subcommand | sed '/^$/d')" --bind 'enter:execute(note {1} edit {2})' --bind ctrl-h:up,ctrl-l:down ;;
 
 				*) SHOW_PENDING="false" list "$subcommand" | sed '/^$/d' ;;
 			esac
@@ -45,17 +47,28 @@ main() {
 list() {
 	local prj
 	[[ "$1" == "" ]] && prj="*" || prj="$1"
+
+	 while read -r file; do
+		len=$(calc_prj_len "$file")
+		[[ "$len" -gt "$maxlen" ]] && maxlen="$len"
+	done < <(find "$PRJDIR" -path "$PRJDIR/$prj/notes/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]/README.md" -type f)
 	find "$PRJDIR" -path "$PRJDIR/$prj/notes/[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]/README.md" -type f | while read -r file; do
 		process_file "$file"
 	done
 	echo ""
 }
 
+calc_prj_len() {
+	local prj
+	prj=$(dirname "$(dirname "$(dirname "$1")")")
+	prj=$(basename "$prj")
+	echo "${#prj}"
+}
 
 process_file() {
 	local file output
 	file="$1"
-	output=$(grep -E '^[A-Z]+: .+( #[^ ]+)?( @[^ ]+)?( >> [^ ]+)?$' "$file")
+	output=$(grep -E '^\s*[A-Z]+: .+( #[^ ]+)?( @[^ ]+)?( >> [^ ]+)?$' "$file")
 	if [[ -n "$output" ]]; then
 		local full_path z prj
 
@@ -79,6 +92,7 @@ process_line() {
 	zettel="$3"
 
 	keyword=${line%%:*}
+	keyword=$(echo "$keyword" | xargs)
 	# If keyword is not in the list of valid keywords, skip this entry
 	if [[ ! "${ACTIVE_KEYWORDS[*]}" =~ $keyword && ! "${COMPLETED_KEYWORDS[*]}" =~ $keyword ]]; then
 		return
@@ -107,19 +121,19 @@ process_line() {
 	ACTIVE_COLOR=$(tput setaf 13)
 	COMPLETED_COLOR=$(tput setaf 10)
 	TASK_COLOR=$(tput setaf 15)
-	TAG_COLOR=$(tput setaf 0 ; tput setab 5)
+	TAG_COLOR=$(tput setaf 15 ; tput bold; tput setab 5)
 	DATE_COLOR=$(tput setaf 1 ; tput setab 15)
 	ASSIGNEE_COLOR=$(tput setaf 15 ; tput bold ; tput setab 4)
 	NORMAL=$(tput sgr0)
 
 	# Print the project name and the task
-	printf "%s%s%s" "$PRJ_COLOR" "$project" "$NORMAL"
+	printf "%s%-${maxlen}s%s" "$PRJ_COLOR" "$project" "$NORMAL"
 	# Print the zettel directory and the task
 	printf " %s%s%s" "$PRJ_COLOR" "$zettel" "$NORMAL"
 	if [[ "${ACTIVE_KEYWORDS[*]}" =~ $keyword ]]; then
-		printf " %s%-12s%s" "$ACTIVE_COLOR" "$keyword" "$NORMAL"
+		printf " %s%-8s%s" "$ACTIVE_COLOR" "$keyword" "$NORMAL"
 	else
-		printf " %s%-12s%s" "$COMPLETED_COLOR" "$keyword" "$NORMAL"
+		printf " %s%-8s%s" "$COMPLETED_COLOR" "$keyword" "$NORMAL"
 	fi
 	printf " %s%s%s " "$TASK_COLOR" "$title" "$NORMAL"
 	[[ -n "$tag" ]] && printf " %s %s %s " "$TAG_COLOR" "$tag" "$NORMAL"

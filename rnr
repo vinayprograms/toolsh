@@ -17,20 +17,12 @@ main() {
 }
 
 prerequisites_check() {
-	if ! command -v task &> /dev/null ; then
-		echo "'taskwarrior' is not installed. Please install it first."
-		exit 1
-	fi
 	if ! command -v hxselect &> /dev/null ; then
 		echo "'HTML-XML-utils' is not installed. Please install it first."
 		exit 1
 	fi
 	if ! command -v hxclean &> /dev/null ; then
 		echo "'HTML-XML-utils' is not installed. Please install it first."
-		exit 1
-	fi
-	if ! command -v vit &> /dev/null ; then
-		echo "'vit' is not installed. Please install it first."
 		exit 1
 	fi
 	if [[ ! -f "$PRJDIR/reading-list.md" ]]; then
@@ -48,6 +40,7 @@ read_n_review() {
 	link="$1"
 	title=$(webpage_title "$link")
 	echo "- [$title]($link)" >> "$PRJDIR/reading-list.md"
+	echo "Added '$title' to Reading List"
 }
 
 main "$@"
