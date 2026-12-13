@@ -1,0 +1,333 @@
+#!/bin/bash
+set -u -o pipefail
+
+state_dir=${XDG_STATE_HOME:-$HOME/.local/state}/restore-desktop
+snapshot=$state_dir/desktop.json
+
+query() { timeout 8 "$@"; }
+hypr_json() { query hyprctl -j "$1"; }
+
+lua_string() {
+    local LC_ALL=C value=$1 index
+    printf '"'
+    for ((index=0; index<${#value}; index++)); do
+        printf '\\%03d' "'${value:index:1}"
+    done
+    printf '"'
+}
+
+dispatch() {
+    local result
+    result=$(query hyprctl dispatch "$1") || return 1
+    [[ $result == ok ]] || { printf '%s\n' "$result" >&2; return 1; }
+}
+
+focus() { dispatch "hl.dsp.focus({workspace=$(lua_string "$1")})"; }
+
+walk() {
+    local child
+    for child in ${children[$1]-}; do
+        case ${names[$child]} in
+            bash|zsh|fish|sh|dash) [[ -n $shell_pid ]] || shell_pid=$child ;;
+            crush) agents+=("$child"); continue ;;
+            foot|footclient|ghostty) continue ;;
+        esac
+        walk "$child"
+    done
+}
+
+capture_terminal() {
+    local geometry=$1 pid=$2 shell_pid='' cwd=$HOME shell=/usr/bin/bash proc workdir binary
+    local workarg='' session='' explicit=false clean=false index entry flag continue_flag=''
+    local -a agents=() args=() agent=() lookup=() flags=()
+    if [[ $3 == 1 ]]; then walk "$pid"; fi
+    if [[ -n $shell_pid ]]; then
+        cwd=$(readlink "/proc/$shell_pid/cwd") || return 1
+        shell=$(readlink "/proc/$shell_pid/exe") || return 1
+    fi
+    entry=$(jq -cn --argjson geometry "$geometry" --arg cwd "$cwd" --arg shell "$shell" \
+        '$geometry + {$cwd,$shell}') || return 1
+    if ((${#agents[@]} != 1)); then
+        if ((${#agents[@]} > 1)); then
+            printf 'Multiple Crush processes in terminal PID %s; not guessing.\n' "$pid" >&2
+        fi
+        printf '%s\n' "$entry"
+        return
+    fi
+    proc=/proc/${agents[0]}
+    workdir=$(readlink "$proc/cwd") && binary=$(readlink "$proc/exe") &&
+        mapfile -td '' args < "$proc/cmdline" || return 1
+    for ((index=1; index<${#args[@]}; index++)); do
+        flag=${args[index]}
+        while [[ $flag =~ ^-([Cdy])([CdycDsH].+|[CdycDsH])$ ]]; do
+            flags+=("-${BASH_REMATCH[1]}")
+            flag=-${BASH_REMATCH[2]}
+        done
+        case $flag in
+            -[cDsH]?*) flags+=("${flag:0:2}" "${flag:2}") ;;
+            --cwd|-c|--session|-s|--data-dir|-D|--host|-H|--prompt)
+                flags+=("$flag" "${args[++index]-}") ;;
+            *) flags+=("$flag") ;;
+        esac
+    done
+    for ((index=0; index<${#flags[@]}; index++)); do
+        flag=${flags[index]}
+        case $flag in
+            --cwd|-c) workarg=${flags[++index]-}; workarg=${workarg#=} ;;
+            --cwd=*) workarg=${flag#*=} ;;
+            --session|-s) session=${flags[++index]-}; session=${session#=} ;;
+            --session=*) session=${flag#*=} ;;
+            --continue|-C|--continue=true|-C=true) continue_flag=$flag ;;
+            --continue=false|-C=false) ;;
+            --data-dir|-D|--host|-H)
+                index=$((index+1))
+                lookup+=("$flag" "${flags[index]#=}")
+                agent+=("${lookup[@]: -2}") ;;
+            --data-dir=*|--host=*) lookup+=("$flag"); agent+=("$flag") ;;
+            --prompt) agent+=("$flag" "${flags[++index]-}") ;;
+            --clean|--clean=true) clean=true; agent+=("$flag") ;;
+            --clean=false|--debug|-d|--normal|--yolo|-y|--prompt=*|--debug=*|-d=*|--normal=*|--yolo=*|-y=*) agent+=("$flag") ;;
+            *) printf 'Not replaying an unsupported Crush invocation in terminal PID %s.\n' "$pid" >&2
+               printf '%s\n' "$entry"; return ;;
+        esac
+    done
+    if [[ -n $workarg ]]; then
+        [[ $workarg = /* ]] || workarg=$cwd/$workarg
+        workdir=$(realpath -m -- "$workarg") || return 1
+    fi
+    agent=(--cwd "$workdir" "${agent[@]}")
+    if [[ -n $session || $clean == true ]]; then
+        explicit=true
+    else
+        session=$(query "$binary" session list --cwd "$workdir" "${lookup[@]}" --json | jq -r '.[0].id // empty') || return 1
+    fi
+    if [[ -n $session ]]; then
+        agent+=(--session "$session")
+    elif [[ -n $continue_flag ]]; then
+        agent+=("$continue_flag")
+    fi
+    jq -cn --argjson entry "$entry" --argjson explicit "$explicit" --arg session "$session" \
+        '$entry + {$explicit, session: $session, agent: $ARGS.positional}' --args -- "$binary" "${agent[@]}"
+}
+
+capture() {
+    local clients workspaces active processes pid parent name geometry entry rows='' windows count
+    local -A children=() names=()
+    clients=$(hypr_json clients) && workspaces=$(hypr_json workspaces) &&
+        active=$(hypr_json activeworkspace | jq -ce '.id') &&
+        processes=$(query ps -u "$UID" -o pid=,ppid=,comm=) || return 1
+    while read -r pid parent name; do
+        children[$parent]+=" $pid"
+        names[$pid]=$name
+    done <<< "$processes"
+    windows=$(jq -r '
+        def terminal:
+            if .class == "foot" or (.class | startswith("desktop-restore-")) then "foot"
+            elif .class == "com.mitchellh.ghostty" or (.class | startswith("com.mitchellh.ghostty.restore")) then "ghostty"
+            else null end;
+        map(select(.mapped and .workspace.id > 0) | . + {terminal: terminal})
+        | map(select(.terminal)) as $windows | $windows[] | .pid as $pid
+        | [$pid, ([$windows[] | select(.pid == $pid)] | length),
+           ({workspace:.workspace.id, terminal, at, size, floating} | tojson)] | join("\t")
+    ' <<< "$clients") || return 1
+    while IFS=$'\t' read -r pid count geometry; do
+        [[ -n $pid ]] || continue
+        entry=$(capture_terminal "$geometry" "$pid" "$count") || return 1
+        rows+="$entry"$'\n'
+    done <<< "$windows"
+    jq -cs --argjson clients "$clients" --argjson workspaces "$workspaces" --argjson active "$active" '
+        . as $entries | {
+            terminals: map(. as $entry |
+                if ((.session // "") != "") and (.explicit | not) and
+                    ([$entries[] | select(.session == $entry.session)] | length) > 1
+                then del(.agent) else . end | del(.explicit, .session))
+                | sort_by(.workspace, .at, .size, .terminal),
+            browser: [$clients[] | select(.class == "chromium" and .mapped and .workspace.id > 0) | .workspace.id],
+            names: ($workspaces | map(select(.id > 0) | {key: (.id | tostring), value: .name}) | from_entries),
+            layouts: ($workspaces | map(select(.id > 0) | {key: (.id | tostring), value: .tiledLayout}) | from_entries),
+            $active
+        }' <<< "$rows"
+}
+
+wait_for() {
+    local attempt
+    for ((attempt=0; attempt<60; attempt++)); do
+        if hypr_json clients | jq -e --arg app "$1" 'any(.[]; .class == $app and .mapped)' >/dev/null; then
+            return 0
+        fi
+        sleep 0.15
+    done
+    printf 'Timed out waiting for %s\n' "$1" >&2
+    return 1
+}
+
+launch_terminal() {
+    local entry=$1 app=$2 cwd shell runner
+    local -a agent=() command terminal
+    cwd=$(jq -r '.cwd' <<< "$entry") || return 1
+    shell=$(jq -r '.shell' <<< "$entry") || return 1
+    [[ -d $cwd ]] || cwd=$HOME
+    [[ -x $shell ]] || shell=/usr/bin/bash
+    command=("$shell")
+    mapfile -td '' agent < <(jq -j '.agent[]? | ., "\u0000"' <<< "$entry")
+    if ((${#agent[@]})); then
+        [[ -x ${agent[0]} ]] || agent[0]=crush
+        runner='shell=$1; shift; "$@"; exec "$shell"'
+        command=(/bin/bash -ic "$runner" restore-omarchy "$shell" "${agent[@]}")
+    fi
+    if [[ $(jq -r '.terminal // "foot"' <<< "$entry") == ghostty ]] && command -v ghostty >/dev/null; then
+        terminal=(ghostty --gtk-single-instance=false --class="$app" --working-directory="$cwd" -e)
+    else
+        terminal=(foot --app-id "$app" --working-directory "$cwd")
+    fi
+    "${terminal[@]}" "${command[@]}" 9>&- &
+    wait_for "$app"
+}
+
+workspace_plan() {
+    jq -c --arg workspace "$1" '
+        def end_at($axis): .at[$axis] + .size[$axis];
+        def tree:
+            if length == 1 then {anchor: .[0].index}
+            elif length == 0 or any(.[]; (.at == null or .size == null)) then null
+            else . as $panes | first(
+                range(2) as $axis | ($panes | sort_by(.at[$axis])) as $ordered
+                | range(1; length) as $index
+                | $ordered[:$index] as $before | $ordered[$index:] as $after
+                | ($before | map(end_at($axis)) | max) as $lower
+                | $after[0].at[$axis] as $upper
+                | select($lower <= $upper)
+                | ($ordered[0].at[$axis]) as $start
+                | ($ordered | map(end_at($axis)) | max) as $end
+                | ($before | tree) as $left | ($after | tree) as $right
+                | select($left != null and $right != null and $end > $start)
+                | {anchor: $left.anchor, left: $left, right: $right,
+                   direction: (["r", "d"][$axis]),
+                   ratio: (($lower + $upper - 2 * $start) / ($end - $start))}
+            ) // null end;
+        . as $saved
+        | [.terminals | to_entries[] | select((.value.workspace | tostring) == $workspace)
+           | .value + {index: .key}] as $panes
+        | ($panes | map(select(.floating != true))) as $tiled
+        | {panes: $panes, tree: (if ($saved.layouts[$workspace] // "") == "dwindle" then $tiled | tree else null end)}
+    '
+}
+
+restore_splits() {
+    local tree=$1 direction ratio anchor sibling
+    [[ $(jq -r '.direction // empty' <<< "$tree") ]] || return 0
+    read -r anchor sibling direction ratio < <(jq -r '[.anchor,.right.anchor,.direction,.ratio] | @tsv' <<< "$tree")
+    dispatch "hl.dsp.focus({window=$(lua_string "class:^${apps[$anchor]}$")})" &&
+        dispatch "hl.dsp.layout(\"preselect $direction\")" &&
+        launch_terminal "${panes[$sibling]}" "${apps[$sibling]}" &&
+        dispatch "hl.dsp.focus({window=$(lua_string "class:^${apps[$sibling]}$")})" &&
+        dispatch "hl.dsp.layout(\"splitratio $ratio exact\")" || return 1
+    restore_splits "$(jq -c '.left' <<< "$tree")" && restore_splits "$(jq -c '.right' <<< "$tree")"
+}
+
+restore_floating() {
+    local entry=$1 app=$2 selector x y width height old_x old_y
+    selector=$(lua_string "class:^$app$")
+    read -r x y width height < <(jq -r '[.at[], .size[]] | @tsv' <<< "$entry")
+    dispatch "hl.dsp.window.float({action=\"enable\",window=$selector})" &&
+        dispatch "hl.dsp.window.resize({x=$width,y=$height,relative=false,window=$selector})" || return 1
+    read -r old_x old_y < <(hypr_json clients | jq -r --arg app "$app" '.[] | select(.class == $app) | .at | @tsv')
+    dispatch "hl.dsp.window.move({x=$((x-old_x)),y=$((y-old_y)),relative=true,window=$selector})"
+}
+
+restore_workspace() {
+    local workspace=$1 plan=$2 tree index entry terminal
+    local -a panes=() apps=()
+    while IFS= read -r entry; do
+        index=$(jq -r '.index' <<< "$entry") || return 1
+        terminal=$(jq -r '.terminal // "foot"' <<< "$entry") || return 1
+        panes[index]=$entry
+        if [[ $terminal == ghostty ]] && command -v ghostty >/dev/null; then
+            apps[index]=com.mitchellh.ghostty.restore$index
+        else
+            apps[index]=desktop-restore-$index
+        fi
+    done < <(jq -c '.panes[]' <<< "$plan")
+    focus "$workspace" || return 1
+    tree=$(jq -c '.tree' <<< "$plan") || return 1
+    if [[ $tree != null ]]; then
+        index=$(jq -r '.anchor' <<< "$tree") || return 1
+        launch_terminal "${panes[$index]}" "${apps[$index]}" && restore_splits "$tree" || return 1
+    fi
+    for index in "${!panes[@]}"; do
+        entry=${panes[$index]}
+        if jq -e '.floating == true and .at and .size' <<< "$entry" >/dev/null; then
+            launch_terminal "$entry" "${apps[$index]}" && restore_floating "$entry" "${apps[$index]}" || return 1
+        elif [[ $tree == null ]]; then
+            launch_terminal "$entry" "${apps[$index]}" || return 1
+        fi
+    done
+}
+
+restore() {
+    local saved=$1 entry name workspace browser active clients plan
+    clients=$(hypr_json clients) || return 1
+    if jq -e 'any(.[]; .class == "foot" or .class == "com.mitchellh.ghostty" or (.class | startswith("desktop-restore-") or startswith("com.mitchellh.ghostty.restore")))' <<< "$clients" >/dev/null; then
+        return 0
+    fi
+    while IFS= read -r workspace; do
+        plan=$(workspace_plan "$workspace" <<< "$saved") || return 1
+        restore_workspace "$workspace" "$plan" || return 1
+    done < <(jq -r '[.terminals[].workspace] | unique[]' <<< "$saved")
+    browser=$(jq -r '.browser[0] // empty' <<< "$saved") || return 1
+    if [[ -n $browser ]] && ! hypr_json clients | jq -e 'any(.[]; .class == "chromium")' >/dev/null; then
+        focus "$browser" || return 1
+        chromium --restore-last-session 9>&- &
+        wait_for chromium || return 1
+    fi
+    while IFS= read -r entry; do
+        workspace=$(jq -r '.key' <<< "$entry") || return 1
+        name=$(jq -r '.value' <<< "$entry") || return 1
+        [[ $name == "$workspace" ]] || dispatch "hl.dsp.workspace.rename({workspace=$(lua_string "$workspace"),name=$(lua_string "$name")})" || return 1
+    done < <(jq -c '.names | to_entries[]' <<< "$saved")
+    active=$(jq -r '.active' <<< "$saved") || return 1
+    if ((active > 0)); then focus "$active" || return 1; fi
+}
+
+watch() {
+    local previous=$1 current pending='' since=0
+    while true; do
+        if current=$(capture); then
+            if [[ $current != "$pending" ]]; then pending=$current; since=$SECONDS; fi
+            if [[ $current != "$previous" ]] && {
+                ((SECONDS - since >= 30)) || jq -e --argjson old "$previous" '
+                    def counts: [(.terminals | length), (.browser | length), (.names | length), ([.terminals[] | select(.agent)] | length)];
+                    [counts, ($old | counts)] | transpose | all(.[]; .[0] >= .[1])
+                ' <<< "$current" >/dev/null;
+            }; then
+                if printf '%s\n' "$current" > "$state_dir/desktop.tmp" &&
+                    mv -f -- "$state_dir/desktop.tmp" "$snapshot"; then
+                    previous=$current
+                fi
+            fi
+        else
+            printf 'Desktop snapshot failed; keeping the previous snapshot.\n' >&2
+        fi
+        sleep 5
+    done
+}
+
+main() {
+    local mode=${1:-start} previous='{"terminals":[],"browser":[],"names":{}}'
+    case $mode in
+        preview) capture | jq .; return ;;
+        start|watch) ;;
+        *) printf 'Usage: %s [start|watch|preview]\n' "$0" >&2; return 2 ;;
+    esac
+    umask 077
+    mkdir -p -- "$state_dir" || return 1
+    exec 9> "$state_dir/lock" || return 1
+    flock -n 9 || return 0
+    if [[ -f $snapshot ]]; then
+        previous=$(jq -c . "$snapshot") || return 1
+        if [[ $mode == start ]]; then restore "$previous" || return 1; fi
+    fi
+    watch "$previous"
+}
+
+main "$@"
